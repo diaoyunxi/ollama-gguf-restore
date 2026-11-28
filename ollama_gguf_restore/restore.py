@@ -199,6 +199,10 @@ def _emit_layer(src: str, dst: str, link: str) -> None:
 
 def _link_file(src: str, dst: str, hard: bool) -> None:
     if hard:
-        os.link(src, dst, strict=False)
+        # os.link() 没有 strict 这个关键字参数（Python 3.12 实测抛
+        # TypeError: 'strict' is an invalid keyword argument for link()）。
+        # 由于 _emit_layer 只捕获 OSError，该异常不会被回退成普通复制，
+        # 导致 --link hard / restore-all --link hard 直接崩溃。
+        os.link(src, dst)
     else:
         os.symlink(src, dst, target_is_directory=False)
