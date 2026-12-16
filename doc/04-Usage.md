@@ -27,3 +27,6 @@ python -m ollama_gguf_restore restore-all -o ./restored
 | `-v/--verbose`  | off     | print each concatenated shard                       |
 
 Output filename: `<name>-<quant>.gguf` (e.g. `llama3-q8_0.gguf`).
+With `restore-all`, if several tags of the same model would produce the same
+filename, the tag is inserted (`<name>-<tag>-<quant>.gguf`) so nothing is
+overwritten or skipped.

@@ -200,10 +200,19 @@ def list_models(models_dir: str) -> List[ModelRef]:
 
             layers: List[Layer] = []
             for layer_info in manifest.get("layers", []) or []:
+                if not isinstance(layer_info, dict):
+                    continue
+                # 畸形 manifest 的 size 可能是字符串/None/非数字；int() 直接抛
+                # ValueError 会让整个 list / restore-all 崩溃，与"跳过畸形 manifest"
+                # 的约定不符。
+                try:
+                    size = int(layer_info.get("size", 0) or 0)
+                except (TypeError, ValueError):
+                    size = 0
                 layer = Layer(
                     media_type=layer_info.get("mediaType", ""),
                     digest=layer_info.get("digest", ""),
-                    size=int(layer_info.get("size", 0)),
+                    size=size,
                 )
                 layer.blob_path = os.path.join(blobs_dir, layer.filename)
                 layer.blob_exists = os.path.exists(layer.blob_path)
