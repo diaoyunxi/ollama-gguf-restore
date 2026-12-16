@@ -60,11 +60,15 @@ def _dump_gguf_info(ref: ModelRef) -> None:
         return
     # Inspect the first model layer's header.
     target = layers[0].blob_path
-    if not target:
-        print("  (no blob path resolved)")
+    if not target or not layers[0].blob_exists:
+        print("  (model layer blob missing on disk; skip GGUF header)")
         return
-    with open(target, "rb") as fh:
-        head = fh.read(_GGUF_PEEK)
+    try:
+        with open(target, "rb") as fh:
+            head = fh.read(_GGUF_PEEK)
+    except OSError as exc:
+        print(f"  (cannot read model layer blob: {exc})")
+        return
     info = parse_gguf_header(head)
     print(f"  blob   : {layers[0].filename}")
     print(info.summary())
@@ -160,10 +164,17 @@ def cmd_restore_all(args: argparse.Namespace) -> int:
         print("No models found; nothing to restore.")
         return 1
     out = args.out or "out"
+    # default_output_name 不含 tag，同名模型的不同 tag 会撞到同一个输出文件，
+    # 使第二个模型必然 FileExistsError。仅对发生碰撞的组加上 tag 以区分。
+    from collections import Counter
+    from .restore import default_output_name
+    counts = Counter(default_output_name(ref) for ref in models)
     ok = 0
     warn = 0
     fail = 0
     for ref in models:
+        base_name = default_output_name(ref)
+        name = default_output_name(ref, include_tag=True) if counts[base_name] > 1 else None
         try:
             result = restore_model(
                 ref,
@@ -172,6 +183,7 @@ def cmd_restore_all(args: argparse.Namespace) -> int:
                 overwrite=args.overwrite,
                 max_shards=args.max_shards,
                 verbose=False,
+                output_name=name,
             )
         except (FileNotFoundError, FileExistsError, ValueError) as exc:
             print(f"[FAIL] {ref.reference}: {exc}")
@@ -272,7 +284,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    # resolve() 抛 LookupError，restore_model() 抛 FileNotFoundError /
+    # FileExistsError / ValueError；这些都是预期内的用户输入/环境错误，
+    # 应给出一行可读提示与稳定退出码，而不是把 traceback 甩给用户。
+    try:
+        return args.func(args)
+    except (LookupError, FileNotFoundError, FileExistsError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

@@ -67,18 +67,26 @@ def _safe_filename_component(*parts) -> str:
     return "-".join(cleaned) if cleaned else "model"
 
 
-def default_output_name(model: ModelRef) -> str:
-    """``<name>-<quant>.gguf`` mirroring what a typical user expects."""
+def default_output_name(model: ModelRef, include_tag: bool = False) -> str:
+    """``<name>-<quant>.gguf`` mirroring what a typical user expects.
+
+    ``include_tag=True`` produces ``<name>-<tag>-<quant>.gguf``; used when
+    several tags of the same model would otherwise collide in one output dir.
+    """
     quant = model.config.quantization if model.config else "unknown"
-    base = _safe_filename_component(model.name)
+    parts = [model.name]
+    if include_tag:
+        parts.append(model.tag)
+    base = _safe_filename_component(*parts)
     return f"{base}-{_safe_filename_component(quant)}.gguf"
 
 
-def default_output_path(model: ModelRef, out_dir: str) -> str:
+def default_output_path(model: ModelRef, out_dir: str,
+                        name: Optional[str] = None) -> str:
     target = out_dir
     if not os.path.isabs(target):
         target = os.path.abspath(target)
-    return os.path.join(target, default_output_name(model))
+    return os.path.join(target, name or default_output_name(model))
 
 
 def _verify_gguf(path: str) -> str:
@@ -87,17 +95,19 @@ def _verify_gguf(path: str) -> str:
         return f"missing: {path}"
     if not is_gguf(path):
         return "not a GGUF file (magic mismatch)"
+    size = os.path.getsize(path)
     with open(path, "rb") as fh:
         head = fh.read(_HEADER_PEEK)
     info = parse_gguf_header(head)
-    if info.error and "data section start" not in info.error:
-        # Only treat structural problems (bad magic/version/count) as hard
-        # errors. A truncated header peek on a huge file is acceptable.
-        if info.version in (2, 3) and info.parse_complete:
-            return "header complete but unexpected"
-        if "bad magic" in info.error or "unsupported GGUF version" in info.error:
-            return info.error
-    return ""
+    if not info.error:
+        return ""
+    if "bad magic" in info.error or "unsupported GGUF version" in info.error:
+        return info.error
+    # 只有在 peek 确实截断了文件时，元数据解析失败才可接受（头可能跨过 8MB）。
+    # 文件已完整读入却仍解析不了，说明它不是有效 GGUF，不能报 [OK]。
+    if size > _HEADER_PEEK and "data section start" not in info.error:
+        return ""
+    return info.error
 
 
 def restore_model(
@@ -108,6 +118,7 @@ def restore_model(
     overwrite: bool = False,
     max_shards: int = 8,
     verbose: bool = False,
+    output_name: Optional[str] = None,
 ) -> RestoreResult:
     """Write a ``.gguf`` file for ``model`` into ``out_dir``.
 
@@ -115,6 +126,8 @@ def restore_model(
         ``"symlink"`` avoids duplicating bytes when the blob fits.
     :param max_shards: refuse multi-layer restores above this to avoid
         writing absurdly large files from a mis-parsed manifest.
+    :param output_name: override the generated filename (used by
+        ``restore-all`` to disambiguate tags of the same model).
     """
     model_layers = model.model_layers
     if not model_layers:
@@ -139,7 +152,7 @@ def restore_model(
         )
 
     os.makedirs(out_dir, exist_ok=True)
-    out_path = default_output_path(model, out_dir)
+    out_path = default_output_path(model, out_dir, name=output_name)
     if os.path.exists(out_path) and not overwrite:
         raise FileExistsError(f"output exists (use overwrite=True): {out_path}")
 
