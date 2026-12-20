@@ -244,3 +244,57 @@ class TestReviewFollowups:
         assert rc == 2
         assert "[FAIL]" in printed and "permission denied" in printed
         assert "restored" in printed, "单个 OSError 不应中断汇总"
+
+
+class TestMalformedManifestFields:
+    """manifest 里的字段类型不符合约定时，枚举与 CLI 不应抛 traceback。"""
+
+    @staticmethod
+    def _rewrite_manifest(models, mutate):
+        path = os.path.join(
+            models, "manifests", "registry.ollama.ai", "library", "mini", "latest"
+        )
+        with open(path, encoding="utf-8") as f:
+            manifest = json.load(f)
+        mutate(manifest)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
+        return path
+
+    @pytest.mark.parametrize(
+        "value", ["sha256:cfg", ["sha256:cfg"], 42, None]
+    )
+    def test_non_dict_config_is_ignored(self, tmp_path, capsys, value):
+        models, _ = _tree(str(tmp_path))
+        self._rewrite_manifest(models, lambda m: m.__setitem__("config", value))
+        refs = list_models(models)
+        assert len(refs) == 1
+        assert refs[0].config is None
+        assert main(["list", "-d", models]) == 0
+        assert "Traceback" not in capsys.readouterr().err
+
+    @pytest.mark.parametrize("value", [123, None, ["sha256:ggufmini"]])
+    def test_non_string_digest_manifest_is_skipped(self, tmp_path, value):
+        models, _ = _tree(str(tmp_path))
+        self._rewrite_manifest(
+            models, lambda m: m["layers"][0].__setitem__("digest", value)
+        )
+        assert list_models(models) == []
+
+    def test_non_string_model_field_falls_back_to_path(self, tmp_path, capsys):
+        models, _ = _tree(str(tmp_path))
+        self._rewrite_manifest(models, lambda m: m.__setitem__("model", ["x"]))
+        refs = list_models(models)
+        assert len(refs) == 1
+        assert refs[0].qualified_name.endswith("/library/mini")
+        assert main(["inspect", "mini", "-d", models, "--no-gguf"]) == 0
+        assert "Traceback" not in capsys.readouterr().err
+
+    def test_non_object_manifest_is_skipped(self, tmp_path):
+        models, _ = _tree(str(tmp_path))
+        path = os.path.join(
+            models, "manifests", "registry.ollama.ai", "library", "mini", "latest"
+        )
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(["not", "a", "manifest"], f)
+        assert list_models(models) == []

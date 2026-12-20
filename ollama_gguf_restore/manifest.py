@@ -137,7 +137,11 @@ class ModelRef:
 
 
 def _read_config(blobs_dir: str, manifest: dict) -> Optional[ModelConfig]:
-    cfg = manifest.get("config") or {}
+    cfg = manifest.get("config")
+    # config 可能是字符串/列表等脏数据，直接 .get 会抛 AttributeError
+    # 并让整个 list_models 及所有依赖它的 CLI 命令崩溃
+    if not isinstance(cfg, dict):
+        return None
     digest = cfg.get("digest")
     if not digest:
         return None
@@ -160,6 +164,9 @@ def _model_name_from_manifest(manifest_path: str, manifest: dict) -> tuple:
     parent = os.path.dirname(manifest_path)
     name = os.path.basename(parent)
     model_field = manifest.get("model")
+    # 非字符串的 model 字段既不能 rsplit，也不该被 qualified_name 原样返回
+    if not isinstance(model_field, str):
+        model_field = None
     # Ollama's "model" field is the fully-qualified registry reference; the
     # last path component is the local name we care about.
     if model_field:
@@ -189,6 +196,8 @@ def list_models(models_dir: str) -> List[ModelRef]:
                     manifest = json.load(fh)
             except (OSError, json.JSONDecodeError):
                 continue
+            if not isinstance(manifest, dict):
+                continue
 
             # registry / namespace are the two path components between
             # manifests/ and the model directory.
@@ -216,9 +225,16 @@ def list_models(models_dir: str) -> List[ModelRef]:
                     size = int(layer_info.get("size", 0) or 0)
                 except (TypeError, ValueError, OverflowError):
                     size = 0
+                media_type = layer_info.get("mediaType", "")
+                digest = layer_info.get("digest", "")
+                # digest 非字符串时 Layer.filename 的 blob_name() 会抛
+                # AttributeError；这类分片无法定位 blob，跳过整个 manifest
+                if not isinstance(digest, str) or not digest:
+                    invalid = True
+                    break
                 layer = Layer(
-                    media_type=layer_info.get("mediaType", ""),
-                    digest=layer_info.get("digest", ""),
+                    media_type=media_type if isinstance(media_type, str) else "",
+                    digest=digest,
                     size=size,
                 )
                 layer.blob_path = os.path.join(blobs_dir, layer.filename)
