@@ -157,6 +157,26 @@ class TestVerifyAndManifest:
 
 
 class TestReviewFollowups:
+    def test_overwrite_symlink_output_is_safe(self, tmp_path):
+        """重复 --link symlink --overwrite 不能因写穿链接而失败或破坏 blob。"""
+        import os
+        from ollama_gguf_restore.discovery import resolve
+        from ollama_gguf_restore.restore import restore_model
+
+        models, gguf = _tree(str(tmp_path))
+        ref, _ = resolve("mini", models)
+        out = str(tmp_path / "out")
+        first = restore_model(ref, out, link="symlink")
+        assert os.path.islink(first.output_path)
+        blob = os.path.join(models, "blobs", "sha256-ggufmini")
+
+        second = restore_model(ref, out, link="symlink", overwrite=True)
+        assert second.verified, second.note
+        with open(second.output_path, "rb") as f:
+            assert f.read() == gguf
+        with open(blob, "rb") as f:
+            assert f.read() == gguf, "源 blob 不能被覆盖写坏"
+
     def test_output_name_must_be_basename(self, tmp_path):
         from ollama_gguf_restore.restore import default_output_path
         models, _ = _tree(str(tmp_path))
