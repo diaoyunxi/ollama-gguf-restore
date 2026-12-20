@@ -168,8 +168,15 @@ def restore_model(
 
     os.makedirs(out_dir, exist_ok=True)
     out_path = default_output_path(model, out_dir, name=output_name)
-    if os.path.exists(out_path) and not overwrite:
-        raise FileExistsError(f"output exists (use overwrite=True): {out_path}")
+    # lexists 才能看见断链；exists 对断链返回 False，会漏报"输出已存在"。
+    if os.path.lexists(out_path):
+        if not overwrite:
+            raise FileExistsError(f"output exists (use overwrite=True): {out_path}")
+        if os.path.islink(out_path):
+            # 必须摘掉链接本身再写：链接回退路径 shutil.copyfile(blob, link)
+            # 会抛 SameFileError；分片拼接的 open(..., "wb") 更会跟随链接
+            # 截断并写坏 Ollama 的 blob 文件。
+            os.unlink(out_path)
 
     total_bytes = 0
 
