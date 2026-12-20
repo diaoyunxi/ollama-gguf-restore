@@ -77,6 +77,7 @@ class GgufInfo:
     tensors: List[GgufTensorInfo] = field(default_factory=list)
     data_section_offset: Optional[int] = None
     parse_complete: bool = False
+    truncated: bool = False  # parser 因缓冲区在数据结束前耗尽而中断
     error: Optional[str] = None
 
     @property
@@ -187,9 +188,12 @@ def _read_key(cur: _Cursor, enc: str) -> bytes:
 
 def _try_parse(
     data: bytes, n_kv: int, n_tensors: int, kv_start: int, enc: str,
+    exhausted: Optional[List[bool]] = None,
 ) -> Optional[Tuple[int, List[GgufKV], List[GgufTensorInfo], int]]:
     """Attempt one hypothesis.  Returns ``(score, kvs, tensors, data_start)``
-    on a clean parse, else ``None``."""
+    on a clean parse, else ``None``.  ``exhausted`` collects a flag when the
+    parse stopped because the supplied buffer ended (truncated peek), as
+    opposed to encountering malformed metadata."""
     try:
         cur = _Cursor(data, kv_start)
         kvs: List[GgufKV] = []
@@ -210,7 +214,13 @@ def _try_parse(
             offset = cur.u64()
             tensors.append(GgufTensorInfo(name.decode("latin1"), n_dims, dims, ggml_type, offset))
         data_start = cur.off
-    except (ValueError, struct.error, IndexError):
+    except (struct.error, IndexError):
+        # struct.unpack_from / index 越界 = 读到了缓冲区末尾，属于 peek 截断
+        if exhausted is not None:
+            exhausted.append(True)
+        return None
+    except ValueError:
+        # implausible types / counts / key lengths = 元数据损坏
         return None
 
     # A clean parse must have all keys look like dotted identifiers.
@@ -270,10 +280,11 @@ def parse_gguf_header(
             (kv_start, "standard"),
         ]
         best = None  # (score, family, kvs, tensors, data_start)
+        exhausted: List[bool] = []
         for start, enc in candidates:
             if start + 1 > len(data):
                 continue
-            res = _try_parse(data, n_kv, n_tensors, start, enc)
+            res = _try_parse(data, n_kv, n_tensors, start, enc, exhausted)
             if res is None:
                 continue
             score, kvs, tensors, data_start = res
@@ -283,6 +294,7 @@ def parse_gguf_header(
         if best is None:
             # Could not walk metadata (likely a truncated sniff).  The header
             # prefix (magic + version + counts) is still trustworthy.
+            info.truncated = bool(exhausted)
             info.kv_start = kv_start
             if n_kv == 0 and n_tensors == 0 and len(data) >= kv_start:
                 info.parse_complete = True

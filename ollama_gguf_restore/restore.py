@@ -67,18 +67,32 @@ def _safe_filename_component(*parts) -> str:
     return "-".join(cleaned) if cleaned else "model"
 
 
-def default_output_name(model: ModelRef) -> str:
-    """``<name>-<quant>.gguf`` mirroring what a typical user expects."""
+def default_output_name(model: ModelRef, include_tag: bool = False) -> str:
+    """``<name>-<quant>.gguf`` mirroring what a typical user expects.
+
+    ``include_tag=True`` produces ``<name>-<tag>-<quant>.gguf``; used when
+    several tags of the same model would otherwise collide in one output dir.
+    """
     quant = model.config.quantization if model.config else "unknown"
-    base = _safe_filename_component(model.name)
+    parts = [model.name]
+    if include_tag:
+        parts.append(model.tag)
+    base = _safe_filename_component(*parts)
     return f"{base}-{_safe_filename_component(quant)}.gguf"
 
 
-def default_output_path(model: ModelRef, out_dir: str) -> str:
+def default_output_path(model: ModelRef, out_dir: str,
+                        name: Optional[str] = None) -> str:
     target = out_dir
     if not os.path.isabs(target):
         target = os.path.abspath(target)
-    return os.path.join(target, default_output_name(model))
+    chosen = name or default_output_name(model)
+    # 调用方给的 output_name 必须是纯文件名，否则绝对路径或 ../ 会写出 out_dir
+    if (os.path.basename(chosen) != chosen or chosen in ("", ".", "..")
+            or os.path.isabs(chosen) or "/" in chosen or "\\" in chosen
+            or "\x00" in chosen):
+        raise ValueError(f"output_name 必须是文件名，不能包含路径: {chosen!r}")
+    return os.path.join(target, chosen)
 
 
 def _verify_gguf(path: str) -> str:
@@ -87,17 +101,20 @@ def _verify_gguf(path: str) -> str:
         return f"missing: {path}"
     if not is_gguf(path):
         return "not a GGUF file (magic mismatch)"
+    size = os.path.getsize(path)
     with open(path, "rb") as fh:
         head = fh.read(_HEADER_PEEK)
     info = parse_gguf_header(head)
-    if info.error and "data section start" not in info.error:
-        # Only treat structural problems (bad magic/version/count) as hard
-        # errors. A truncated header peek on a huge file is acceptable.
-        if info.version in (2, 3) and info.parse_complete:
-            return "header complete but unexpected"
-        if "bad magic" in info.error or "unsupported GGUF version" in info.error:
-            return info.error
-    return ""
+    if not info.error:
+        return ""
+    if "bad magic" in info.error or "unsupported GGUF version" in info.error:
+        return info.error
+    # 仅当 parser 明确因为 peek 在 header 完成前就耗尽了缓冲区、且文件确实
+    # 大于 peek 时，才把解析失败视作「头太大没读完」；否则（元数据损坏、
+    # 计数不合理、未知值类型等）必须报错，不能把损坏文件报成 [OK]。
+    if size > len(head) and info.truncated:
+        return ""
+    return info.error
 
 
 def restore_model(
@@ -108,6 +125,7 @@ def restore_model(
     overwrite: bool = False,
     max_shards: int = 8,
     verbose: bool = False,
+    output_name: Optional[str] = None,
 ) -> RestoreResult:
     """Write a ``.gguf`` file for ``model`` into ``out_dir``.
 
@@ -115,6 +133,8 @@ def restore_model(
         ``"symlink"`` avoids duplicating bytes when the blob fits.
     :param max_shards: refuse multi-layer restores above this to avoid
         writing absurdly large files from a mis-parsed manifest.
+    :param output_name: override the generated filename (used by
+        ``restore-all`` to disambiguate tags of the same model).
     """
     model_layers = model.model_layers
     if not model_layers:
@@ -123,6 +143,14 @@ def restore_model(
             "'application/vnd.ollama.image.model' layer"
         )
 
+    denied = [l for l in model_layers if l.blob_access_error]
+    if denied:
+        raise PermissionError(
+            "cannot access blob(s) for {}: {}".format(
+                model.reference,
+                ", ".join(f"{l.filename} ({l.blob_access_error})" for l in denied),
+            )
+        )
     missing = [l for l in model_layers if not l.blob_exists]
     if missing:
         raise FileNotFoundError(
@@ -139,7 +167,7 @@ def restore_model(
         )
 
     os.makedirs(out_dir, exist_ok=True)
-    out_path = default_output_path(model, out_dir)
+    out_path = default_output_path(model, out_dir, name=output_name)
     if os.path.exists(out_path) and not overwrite:
         raise FileExistsError(f"output exists (use overwrite=True): {out_path}")
 

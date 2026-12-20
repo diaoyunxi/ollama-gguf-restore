@@ -70,6 +70,7 @@ class Layer:
     size: int
     blob_path: Optional[str] = None
     blob_exists: bool = False
+    blob_access_error: Optional[str] = None
 
     @property
     def filename(self) -> str:
@@ -198,16 +199,40 @@ def list_models(models_dir: str) -> List[ModelRef]:
 
             name, tag, model_field = _model_name_from_manifest(manifest_path, manifest)
 
+            raw_layers = manifest.get("layers", [])
+            # 非可迭代/非 list 的 layers 容器不能进 for，否则 list / restore-all 崩溃
+            if not isinstance(raw_layers, list):
+                continue
             layers: List[Layer] = []
-            for layer_info in manifest.get("layers", []) or []:
+            invalid = False
+            for layer_info in raw_layers:
+                # 任一必需分片条目不是 dict：静默丢弃会写出残缺 GGUF，跳过整个 manifest
+                if not isinstance(layer_info, dict):
+                    invalid = True
+                    break
+                # size 可能是字符串/None/非数字/inf(1e999)；int() 会抛
+                # ValueError / TypeError / OverflowError，不能让整个枚举中断。
+                try:
+                    size = int(layer_info.get("size", 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    size = 0
                 layer = Layer(
                     media_type=layer_info.get("mediaType", ""),
                     digest=layer_info.get("digest", ""),
-                    size=int(layer_info.get("size", 0)),
+                    size=size,
                 )
                 layer.blob_path = os.path.join(blobs_dir, layer.filename)
-                layer.blob_exists = os.path.exists(layer.blob_path)
+                # 区分「真的不存在」与「无权限 stat」：os.path.exists 对两者都返回 False
+                try:
+                    os.stat(layer.blob_path)
+                    layer.blob_exists = True
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    layer.blob_access_error = str(exc)
                 layers.append(layer)
+            if invalid:
+                continue
 
             ref = ModelRef(
                 manifest_path=manifest_path,
