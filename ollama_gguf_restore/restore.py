@@ -86,7 +86,13 @@ def default_output_path(model: ModelRef, out_dir: str,
     target = out_dir
     if not os.path.isabs(target):
         target = os.path.abspath(target)
-    return os.path.join(target, name or default_output_name(model))
+    chosen = name or default_output_name(model)
+    # 调用方给的 output_name 必须是纯文件名，否则绝对路径或 ../ 会写出 out_dir
+    if (os.path.basename(chosen) != chosen or chosen in ("", ".", "..")
+            or os.path.isabs(chosen) or "/" in chosen or "\\" in chosen
+            or "\x00" in chosen):
+        raise ValueError(f"output_name 必须是文件名，不能包含路径: {chosen!r}")
+    return os.path.join(target, chosen)
 
 
 def _verify_gguf(path: str) -> str:
@@ -103,9 +109,10 @@ def _verify_gguf(path: str) -> str:
         return ""
     if "bad magic" in info.error or "unsupported GGUF version" in info.error:
         return info.error
-    # 只有在 peek 确实截断了文件时，元数据解析失败才可接受（头可能跨过 8MB）。
-    # 文件已完整读入却仍解析不了，说明它不是有效 GGUF，不能报 [OK]。
-    if size > _HEADER_PEEK and "data section start" not in info.error:
+    # 仅当 parser 明确因为 peek 在 header 完成前就耗尽了缓冲区、且文件确实
+    # 大于 peek 时，才把解析失败视作「头太大没读完」；否则（元数据损坏、
+    # 计数不合理、未知值类型等）必须报错，不能把损坏文件报成 [OK]。
+    if size > len(head) and info.truncated:
         return ""
     return info.error
 
@@ -136,6 +143,14 @@ def restore_model(
             "'application/vnd.ollama.image.model' layer"
         )
 
+    denied = [l for l in model_layers if l.blob_access_error]
+    if denied:
+        raise PermissionError(
+            "cannot access blob(s) for {}: {}".format(
+                model.reference,
+                ", ".join(f"{l.filename} ({l.blob_access_error})" for l in denied),
+            )
+        )
     missing = [l for l in model_layers if not l.blob_exists]
     if missing:
         raise FileNotFoundError(

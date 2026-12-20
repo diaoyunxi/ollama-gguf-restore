@@ -48,9 +48,12 @@ def _print_model_summary(ref: ModelRef) -> None:
     n_model_layers = len(ref.model_layers)
     print(f"{ref.reference:32} quant={quant:8} arch={arch:12} "
           f"model-layers={n_model_layers} size={_human_size(ref.model_size)}")
-    missing = [l for l in ref.model_layers if not l.blob_exists]
+    missing = [l for l in ref.model_layers if not l.blob_exists and not l.blob_access_error]
     if missing:
         print(f"  ! {len(missing)} model blob(s) missing on disk")
+    denied = [l for l in ref.model_layers if l.blob_access_error]
+    if denied:
+        print(f"  ! {len(denied)} model blob(s) inaccessible: {denied[0].blob_access_error}")
 
 
 def _dump_gguf_info(ref: ModelRef) -> None:
@@ -60,6 +63,10 @@ def _dump_gguf_info(ref: ModelRef) -> None:
         return
     # Inspect the first model layer's header.
     target = layers[0].blob_path
+    if layers[0].blob_access_error:
+        print(f"  (cannot access model layer blob: {layers[0].blob_access_error}; "
+              f"skip GGUF header)")
+        return
     if not target or not layers[0].blob_exists:
         print("  (model layer blob missing on disk; skip GGUF header)")
         return
@@ -113,7 +120,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     print(f"  manifest: {ref.manifest_path}")
     print(f"  layers ({len(ref.layers)}):")
     for layer in ref.layers:
-        mark = "ok" if layer.blob_exists else "MISSING"
+        mark = "ok" if layer.blob_exists else (
+            "INACCESSIBLE" if layer.blob_access_error else "MISSING")
         print(f"    - {layer.media_type or '(?mediaType)'} "
               f"[{layer.size:>12} b] {layer.filename} ({mark})")
     print(f"  model bytes: {_human_size(ref.model_size)}")
@@ -167,14 +175,33 @@ def cmd_restore_all(args: argparse.Namespace) -> int:
     # default_output_name 不含 tag，同名模型的不同 tag 会撞到同一个输出文件，
     # 使第二个模型必然 FileExistsError。仅对发生碰撞的组加上 tag 以区分。
     from collections import Counter
-    from .restore import default_output_name
+    from .restore import default_output_name, default_output_path
     counts = Counter(default_output_name(ref) for ref in models)
+    # 先为所有模型分配并校验输出名，再开始任何一次 restore，避免后写覆盖先写。
+    assigned: List[str] = []
+    used: set = set()
+    for ref in models:
+        base_name = default_output_name(ref)
+        # 同名模型的多个 tag 整组统一切换到带 tag 名，避免只给其中一个改名
+        candidates = ([default_output_name(ref, include_tag=True)]
+                      if counts[base_name] > 1 else [base_name])
+        chosen = next((c for c in candidates if c not in used), None)
+        if chosen is None:
+            # 带 tag 后仍撞名（例如不同命名空间同名同 tag 同量化）：加序号
+            stem = candidates[-1][:-len(".gguf")]
+            i = 2
+            while f"{stem}-{i}.gguf" in used:
+                i += 1
+            chosen = f"{stem}-{i}.gguf"
+        # 统一走 basename 校验，杜绝绝对路径/穿越写出输出目录
+        default_output_path(ref, out, name=chosen)
+        used.add(chosen)
+        assigned.append(chosen)
+    assert len(set(assigned)) == len(assigned), "输出文件名必须唯一"
     ok = 0
     warn = 0
     fail = 0
-    for ref in models:
-        base_name = default_output_name(ref)
-        name = default_output_name(ref, include_tag=True) if counts[base_name] > 1 else None
+    for ref, name in zip(models, assigned):
         try:
             result = restore_model(
                 ref,
@@ -185,7 +212,7 @@ def cmd_restore_all(args: argparse.Namespace) -> int:
                 verbose=False,
                 output_name=name,
             )
-        except (FileNotFoundError, FileExistsError, ValueError) as exc:
+        except (FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
             print(f"[FAIL] {ref.reference}: {exc}")
             fail += 1
             continue
@@ -289,7 +316,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # 应给出一行可读提示与稳定退出码，而不是把 traceback 甩给用户。
     try:
         return args.func(args)
-    except (LookupError, FileNotFoundError, FileExistsError, ValueError) as exc:
+    except (LookupError, FileNotFoundError, FileExistsError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
