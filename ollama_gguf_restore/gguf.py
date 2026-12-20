@@ -45,7 +45,7 @@ _OLLAMA_ARR_COUNT_SIZE = 8   # u64 count in Ollama
 # f32,f64,i8,i16,i32,i64,bool,string,array
 _STANDARD_PRIM = {0: 4, 1: 8, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1}
 _STANDARD_STR, _STANDARD_ARR = 7, 8
-_STANDARD_ARR_COUNT_SIZE = 4  # i32 count in standard
+_STANDARD_ARR_COUNT_SIZE = 8  # u64 count in GGUF v2/v3 (see ggml/include/gguf.h)
 
 
 @dataclass
@@ -162,6 +162,9 @@ def _skip_value(cur: _Cursor, vtype: int, enc: str, base: int = 0) -> None:
         return
     if vtype == arr_id:
         elem = cur.u32()
+        # 两个家族的数组元素个数都是 u64（GGUF v2/v3 规范）：
+        # 若按 4 字节读，count 的高 4 字节会被当成第一个数组元素，
+        # 后续键值/张量描述整体错位，data_section_offset 也会少 4 字节。
         cnt = cur.u64() if cnt_sz == 8 else cur.i32()
         if cnt < 0 or cnt > (64 << 20):
             raise ValueError(f"array count {cnt} implausible")
