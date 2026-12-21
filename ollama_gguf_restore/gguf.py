@@ -125,6 +125,11 @@ class _Cursor:
 
     def nul_terminated(self) -> bytes:
         end = self.data.find(b"\0", self.off)
+        if end == -1:
+            # 缓冲区被截断/键损坏时，data[self.off:-1] 仍会返回尾部片段，
+            # end + 1 又会把游标重置为 0，后续从文件头重新解析出伪造的
+            # 键值与张量描述。明确报错，交由调用方按元数据损坏处理。
+            raise ValueError("unterminated key (missing NUL)")
         seg = self.data[self.off:end]
         self.off = end + 1
         return seg
